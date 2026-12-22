@@ -1,4 +1,5 @@
 use super::duckdb_export::DuckDbExportSnapshot;
+use futures::future::{FusedFuture, FutureExt};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
@@ -25,7 +26,8 @@ use crate::models::connection::DatabaseType;
 use crate::query::{
     await_stream_with_progress_timeout, canceled_error, close_manual_transaction_query_session, close_query_session,
     execute_in_manual_transaction_with_options, execute_sql_statement_with_options, operation_budget_for_pool_key,
-    ManualTransactionExecutionOptions, QueryExecutionOptions, StreamProgressClock, QUERY_CANCELED,
+    query_pool_database, wait_for_result_opt, ManualTransactionExecutionOptions, QueryExecutionOptions,
+    StreamProgressClock, QUERY_CANCELED,
 };
 use crate::query_result_sql::{
     build_query_pagination_execution_plan, has_top_level_top, top_level_rownum_row_count, top_level_top_row_count,
@@ -40,8 +42,8 @@ use crate::xlsx_export::{
 use mysql_async::prelude::Queryable;
 use serde_json::Value;
 use sqlparser::ast::{
-    Expr, GroupByExpr, ObjectName, ObjectNamePart, ObjectType, OrderByKind, SelectItem, Set, SetExpr, Statement,
-    TableFactor,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, ObjectName, ObjectNamePart, ObjectType,
+    OrderByKind, SelectItem, Set, SetExpr, Statement, TableFactor,
 };
 use sqlparser::dialect::{GenericDialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
@@ -49,7 +51,9 @@ use tokio_util::sync::CancellationToken;
 
 const AGENT_UNBOUNDED_ROW_LIMIT: usize = i32::MAX as usize;
 const STREAMING_PAGINATION_UNSUPPORTED_ERROR: &str =
-    "Streaming export is unsupported for this query. Simplify it or use a supported driver.";
+    "Streaming export cannot page through this query. Export a single SELECT statement, or load the full result first and export the loaded rows.";
+const STREAMING_PAGINATION_UNSUPPORTED_IN_TRANSACTION_ERROR: &str =
+    "A manual transaction cannot use a result cursor, and this query cannot be split into pages. Commit or roll back the transaction, then export again.";
 const HIGHGO_STREAMING_PAGINATION_UNSUPPORTED_ERROR: &str =
     "HighGo cannot safely paginate this query for export. Run and export a single SELECT statement that supports LIMIT/OFFSET.";
 const AGENT_SESSION_MISSING_ERROR: &str =
@@ -93,9 +97,11 @@ pub struct QueryResultExportRequest {
     pub insert_mode: SqlInsertMode,
     #[serde(default)]
     pub csv_quote_mode: CsvQuoteMode,
+    #[serde(default)]
+    pub csv_without_bom: bool,
     /// CSV 里 NULL 写成什么。默认 `\N`；空字符串表示关闭该字面量，
     /// 退回「NULL 写成空字段」的旧行为（此时 NULL 与空字符串在文件里无法区分）。
-    #[serde(default = "dbx_formats::csv_export::default_csv_null_literal")]
+    #[serde(default = "dbx_formats::csv_export::default_query_result_csv_null_literal")]
     pub null_literal: String,
     #[serde(default)]
     pub include_sql_sheet: bool,
@@ -148,6 +154,8 @@ pub struct QueryResultExportRequest {
     /// comments on row 2, data from row 3) instead of overriding headers.
     #[serde(default)]
     pub header_comment_rows: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bigint_as_text: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_filter: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,6 +167,16 @@ pub struct QueryResultExportRequest {
     /// 没有表元数据（例如自由 SQL 查询）时为空，此时无法排除主键。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub primary_keys: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryResultExportInvocation {
+    #[serde(flatten)]
+    pub request: QueryResultExportRequest,
+    /// A live MySQL query's session. The export only borrows it and keeps
+    /// `request.client_session_id` for any export-owned resources.
+    pub source_client_session_id: Option<String>,
 }
 
 pub struct StagedExportTarget {
@@ -275,41 +293,69 @@ fn safe_postgres_temp_setup_sql(setup_sql: &[String]) -> Option<Vec<String>> {
     Some(setup_sql.to_vec())
 }
 
-/// MySQL setup statements an export may replay: only `SET @user_var = <literal>`.
-///
-/// Exports run on a dedicated session, so user variables set earlier in the same batch
-/// (`SET @id = '123'; SELECT ... WHERE id = @id`) are NULL there and the export comes back
-/// empty (#13111). Literal user-variable assignments have no side effects and do not depend
-/// on the statements skipped around them, so they are the only ones replayed.
+/// Restore user variables from earlier in the batch when the export uses a separate
+/// session (#13111, #16046). Accept literals and the date conversions used to build
+/// timestamp filters, without replaying expressions that read data or other variables.
 fn mysql_user_variable_setup_sql(setup_sql: &[String]) -> Vec<String> {
     let is_user_variable = |name: &ObjectName| {
         let name = name.to_string();
         name.starts_with('@') && !name.starts_with("@@")
     };
-    let is_literal = |expr: &Expr| match expr {
-        Expr::Value(_) => true,
-        Expr::UnaryOp { expr, .. } => matches!(expr.as_ref(), Expr::Value(_)),
-        _ => false,
-    };
     let dialect = MySqlDialect {};
     setup_sql
         .iter()
         .filter(|sql| {
+            if crate::query_execution_sql::has_dialect_specific_write(sql, DatabaseType::Mysql) {
+                return false;
+            }
             let Ok(statements) = Parser::parse_sql(&dialect, sql) else {
                 return false;
             };
             match statements.as_slice() {
                 [Statement::Set(Set::SingleAssignment { scope: None, hivevar: false, variable, values })] => {
-                    is_user_variable(variable) && values.len() == 1 && is_literal(&values[0])
+                    is_user_variable(variable) && values.len() == 1 && mysql_user_variable_setup_value(&values[0])
                 }
                 [Statement::Set(Set::MultipleAssignments { assignments })] => assignments.iter().all(|assignment| {
-                    assignment.scope.is_none() && is_user_variable(&assignment.name) && is_literal(&assignment.value)
+                    assignment.scope.is_none()
+                        && is_user_variable(&assignment.name)
+                        && mysql_user_variable_setup_value(&assignment.value)
                 }),
                 _ => false,
             }
         })
         .cloned()
         .collect()
+}
+
+fn mysql_user_variable_setup_value(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(_) => true,
+        Expr::UnaryOp { expr, .. } => matches!(expr.as_ref(), Expr::Value(_)),
+        Expr::Nested(expr) => mysql_user_variable_setup_value(expr),
+        Expr::Function(function) => {
+            let arity = match function.name.to_string().to_ascii_lowercase().as_str() {
+                "unix_timestamp" => 1,
+                "str_to_date" => 2,
+                _ => return false,
+            };
+            let FunctionArguments::List(args) = &function.args else {
+                return false;
+            };
+            !function.uses_odbc_syntax
+                && function.parameters == FunctionArguments::None
+                && function.filter.is_none()
+                && function.null_treatment.is_none()
+                && function.over.is_none()
+                && function.within_group.is_empty()
+                && args.duplicate_treatment.is_none()
+                && args.clauses.is_empty()
+                && args.args.len() == arity
+                && args.args.iter().all(|arg| {
+                    matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) if mysql_user_variable_setup_value(expr))
+                })
+        }
+        _ => false,
+    }
 }
 
 fn split_excel_cell_text(value: &str) -> Vec<String> {
@@ -379,7 +425,7 @@ fn start_query_result_xlsx_workbook<W: Write + Seek>(
     let column_comments: &[Option<String>] = request.column_comments.as_deref().unwrap_or(&[]);
     let effective_column_types =
         resolve_export_column_types(columns, column_types, request.export_column_types.as_deref());
-    start_streaming_xlsx_workbook_with_options(
+    Ok(start_streaming_xlsx_workbook_with_options(
         writer,
         Some("Result"),
         columns,
@@ -390,7 +436,8 @@ fn start_query_result_xlsx_workbook<W: Write + Seek>(
         request.numeric_column_right_align,
         request.auto_filter.unwrap_or(true),
         request.header_comment_rows,
-    )
+    )?
+    .with_bigint_as_text(request.bigint_as_text))
 }
 
 fn progress(
@@ -782,6 +829,8 @@ fn supports_streaming_offset_pagination(request: &QueryResultExportRequest, page
         use_agent_cursor: false,
         first_page_uses_actual_sql: true,
         execution_hint: None,
+        server_version: None,
+        server_comment: None,
     });
     let second_page = build_query_pagination_execution_plan(QueryPaginationExecutionPlanOptions {
         sql: request.sql.clone(),
@@ -791,6 +840,8 @@ fn supports_streaming_offset_pagination(request: &QueryResultExportRequest, page
         use_agent_cursor: false,
         first_page_uses_actual_sql: true,
         execution_hint: None,
+        server_version: None,
+        server_comment: None,
     });
 
     let (Some(first_sql), Some(second_sql)) = (first_page.page_sql.as_deref(), second_page.page_sql.as_deref()) else {
@@ -843,6 +894,14 @@ fn streaming_pagination_preflight_error(
 ) -> Option<&'static str> {
     if has_keyset_plan || supports_streaming_offset_pagination(request, page_size) || has_single_execution_bound {
         return None;
+    }
+    // A manual transaction without a usable Agent cursor forces the export
+    // through the transaction's own connection, where result-session cursors
+    // are unavailable. Committing the transaction is the fix, so say that
+    // instead of blaming the query shape. When the caller resolved an Agent
+    // cursor the export pages through it and stays supported.
+    if !use_agent_cursor && request.txn_session_id.as_deref().is_some_and(|id| !id.trim().is_empty()) {
+        return Some(STREAMING_PAGINATION_UNSUPPORTED_IN_TRANSACTION_ERROR);
     }
     if request.database_type == DatabaseType::Highgo {
         return Some(HIGHGO_STREAMING_PAGINATION_UNSUPPORTED_ERROR);
@@ -1049,7 +1108,7 @@ pub async fn export_query_result_core(
     cancel_token: Option<CancellationToken>,
     on_progress: impl Fn(TableExportProgress),
 ) -> Result<(), String> {
-    export_query_result_with_cleanup(state, request, cancel_token, on_progress, false).await.result
+    export_query_result_with_cleanup(state, request, cancel_token, on_progress, false, None).await.result
 }
 
 /// The caller owns the staged destination and confirms its commit or removal.
@@ -1059,16 +1118,35 @@ pub async fn export_query_result_core_with_completion(
     cancel_token: Option<CancellationToken>,
     on_progress: impl Fn(TableExportProgress),
 ) -> crate::table_export::ExportCompletion {
-    export_query_result_with_cleanup(state, request, cancel_token, on_progress, true).await
+    export_query_result_with_cleanup(state, request, cancel_token, on_progress, true, None).await
 }
 
-async fn export_query_result_with_cleanup(
+pub async fn export_query_result_with_cleanup(
     state: &AppState,
     request: &QueryResultExportRequest,
     cancel_token: Option<CancellationToken>,
     on_progress: impl Fn(TableExportProgress),
     report_completion: bool,
+    source_client_session_id: Option<&str>,
 ) -> crate::table_export::ExportCompletion {
+    let policy_check: Result<(), String> = async {
+        crate::query::mysql_data_charset_policy::check_export(state, &request.connection_id, &request.format).await?;
+        if crate::query::mysql_data_charset_policy::enabled_for_connection(state, &request.connection_id).await? {
+            crate::query::check_read_only_for_connection_multi(
+                state,
+                &request.connection_id,
+                &[request.sql.as_str(), request.query_base_sql.as_str()],
+            )
+            .await?;
+            crate::query::check_read_only_for_connection_multi(state, &request.connection_id, &request.setup_sql)
+                .await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = policy_check {
+        return crate::table_export::ExportCompletion { result: Err(error), cleanup: Ok(()) };
+    }
     let mut session_id: Option<String> = None;
     let mut duckdb_snapshot = None;
     let result = export_query_result_core_inner(
@@ -1079,6 +1157,7 @@ async fn export_query_result_with_cleanup(
         &mut session_id,
         report_completion,
         &mut duckdb_snapshot,
+        source_client_session_id,
     )
     .await;
 
@@ -1109,7 +1188,7 @@ async fn export_query_result_with_cleanup(
                 &request.database,
                 &session_id,
                 request.client_session_id.as_deref(),
-                None,
+                request.catalog.as_deref(),
             )
             .await
             .map(|_| ()),
@@ -1119,8 +1198,7 @@ async fn export_query_result_with_cleanup(
         }
     }
     if let Some(client_session_id) = request.client_session_id.as_deref() {
-        let database = request.database.trim();
-        let database = if database.is_empty() { None } else { Some(database) };
+        let database = query_pool_database(request.database.trim(), request.catalog.as_deref());
         if report_completion {
             let pool_close = state
                 .close_client_session_pool_with_completion(&request.connection_id, database, client_session_id)
@@ -1143,6 +1221,7 @@ async fn export_query_result_core_inner(
     session_id: &mut Option<String>,
     externally_staged: bool,
     duckdb_snapshot: &mut Option<DuckDbExportSnapshot>,
+    source_client_session_id: Option<&str>,
 ) -> Result<(), String> {
     let format = request.format.to_lowercase();
     if format != "csv" && format != "xlsx" && format != "json" && format != "txt" && format != "sql" {
@@ -1175,15 +1254,16 @@ async fn export_query_result_core_inner(
     let use_agent_cursor = export_can_use_agent_cursor(request, txn_supports_agent_cursor);
 
     if txn_session_id.is_none() {
-        if try_export_postgres_query_result_stream(
-            state,
-            request,
-            &format,
-            cancel_token.clone(),
-            on_progress,
-            externally_staged,
-        )
-        .await?
+        if (request.database_type != DatabaseType::Mysql || source_client_session_id.is_none())
+            && try_export_postgres_query_result_stream(
+                state,
+                request,
+                &format,
+                cancel_token.clone(),
+                on_progress,
+                externally_staged,
+            )
+            .await?
         {
             return Ok(());
         }
@@ -1210,6 +1290,7 @@ async fn export_query_result_core_inner(
             cancel_token.clone(),
             on_progress,
             externally_staged,
+            source_client_session_id,
         )
         .await?
         {
@@ -1238,7 +1319,9 @@ async fn export_query_result_core_inner(
         None
     };
     if let Some(file) = text_file.as_mut() {
-        file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+        if format != "csv" || !request.csv_without_bom {
+            file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+        }
     }
 
     let mut xlsx = None;
@@ -1328,6 +1411,8 @@ async fn export_query_result_core_inner(
                 use_agent_cursor,
                 first_page_uses_actual_sql: true,
                 execution_hint: None,
+                server_version: None,
+                server_comment: None,
             });
             if let Some(error) = plan.pagination_error {
                 return Err(error);
@@ -1625,18 +1710,10 @@ async fn try_export_postgres_query_result_stream(
         return Ok(false);
     }
 
-    let database = request.database.trim();
-    let pool_key = if database.is_empty() {
-        state.get_or_create_pool_for_session(&request.connection_id, None, request.client_session_id.as_deref()).await?
-    } else {
-        state
-            .get_or_create_pool_for_session(
-                &request.connection_id,
-                Some(database),
-                request.client_session_id.as_deref(),
-            )
-            .await?
-    };
+    let database = query_pool_database(request.database.trim(), request.catalog.as_deref());
+    let pool_key = state
+        .get_or_create_pool_for_session(&request.connection_id, database, request.client_session_id.as_deref())
+        .await?;
     let pool_handle = state.pool_handle(&pool_key).await;
     let Some(pool) = pool_handle.as_ref().and_then(|pool| match pool {
         PoolKind::Postgres(pool) => Some(pool.clone()),
@@ -1662,7 +1739,9 @@ async fn try_export_postgres_query_result_stream(
     let mut text_file = if format == "csv" || format == "txt" {
         let mut file =
             BufWriter::new(File::create(&request.file_path).map_err(|e| format!("Failed to create file: {e}"))?);
-        file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+        if format != "csv" || !request.csv_without_bom {
+            file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+        }
         Some(file)
     } else {
         None
@@ -1815,29 +1894,55 @@ async fn try_export_mysql_query_result_stream(
     cancel_token: Option<CancellationToken>,
     on_progress: &impl Fn(TableExportProgress),
     externally_staged: bool,
+    source_client_session_id: Option<&str>,
 ) -> Result<bool, String> {
     if request.use_agent_cursor {
         return Ok(false);
     }
 
-    let pool_key = if request.database.trim().is_empty() {
-        state.get_or_create_pool_for_session(&request.connection_id, None, request.client_session_id.as_deref()).await?
+    let database = request.database.trim();
+    let catalog = request.catalog.as_deref();
+    let database_scope = query_pool_database(database, catalog);
+    let source = if let Some(session_id) = source_client_session_id.filter(|id| {
+        !id.trim().is_empty()
+            && catalog.is_none()
+            && request.database_type == DatabaseType::Mysql
+            && crate::sql_risk::prove_read_only_for_database(&request.sql, DatabaseType::Mysql)
+                == crate::sql_risk::ReadProof::ProvenReadOnly
+    }) {
+        match state.existing_workload_pool_for_session(&request.connection_id, database_scope, Some(session_id)).await {
+            Some((key, PoolKind::Mysql(pool, mode)))
+                if pool.is_client_session_pool()
+                    && !pool.is_stateless_http_tunnel()
+                    && !state.has_preserved_explicit_transaction(&key).await =>
+            {
+                state
+                    .mysql_client_session_physical_id(&key, &pool, database)
+                    .await
+                    .map(|physical_id| (key, pool, mode, Some(physical_id)))
+            }
+            _ => None,
+        }
     } else {
-        state
-            .get_or_create_pool_for_session(
-                &request.connection_id,
-                Some(request.database.as_str()),
-                request.client_session_id.as_deref(),
-            )
-            .await?
+        None
     };
-    let pool_handle = state.pool_handle(&pool_key).await;
-    let Some((pool, bare)) = pool_handle.as_ref().and_then(|pool| match pool {
-        PoolKind::Mysql(pool, mode) => Some((pool.clone(), *mode == crate::connection::MysqlMode::Bare)),
-        _ => None,
-    }) else {
-        return Ok(false);
+    let (pool_key, pool, mode, borrowed_physical_id) = match source {
+        Some(source) => source,
+        None => {
+            let key = state
+                .get_or_create_pool_for_session(
+                    &request.connection_id,
+                    database_scope,
+                    request.client_session_id.as_deref(),
+                )
+                .await?;
+            let Some(PoolKind::Mysql(pool, mode)) = state.pool_handle(&key).await else {
+                return Ok(false);
+            };
+            (key, pool, mode, None)
+        }
     };
+    let bare = mode == crate::connection::MysqlMode::Bare;
 
     if let Some(execution_id) = request.execution_id.as_deref() {
         state.running_queries.set_pool_key(execution_id, pool_key.clone());
@@ -1845,12 +1950,16 @@ async fn try_export_mysql_query_result_stream(
     state.touch_pool_activity(&pool_key).await;
     let _activity_touch = state.pool_activity_touch(&pool_key);
 
-    let mysql_dialect = {
+    let (mysql_dialect, catalog_dialect) = {
         let configs = state.configs.read().await;
         configs
             .get(&request.connection_id)
             .map(|config| {
-                crate::db::mysql::MySqlQueryDialect::for_connection(config.db_type, config.driver_profile.as_deref())
+                let profile = config.driver_profile.as_deref();
+                (
+                    crate::db::mysql::MySqlQueryDialect::for_connection(config.db_type, profile),
+                    crate::db::mysql::mysql_catalog_dialect(config.db_type, profile),
+                )
             })
             .unwrap_or_default()
     };
@@ -1867,7 +1976,9 @@ async fn try_export_mysql_query_result_stream(
     let mut text_file = if format == "csv" || format == "txt" {
         let mut file =
             BufWriter::new(File::create(&request.file_path).map_err(|e| format!("Failed to create file: {e}"))?);
-        file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+        if format != "csv" || !request.csv_without_bom {
+            file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+        }
         Some(file)
     } else {
         None
@@ -1887,14 +1998,47 @@ async fn try_export_mysql_query_result_stream(
         cancel_token.as_ref(),
     )
     .await?;
-    for setup in mysql_user_variable_setup_sql(&request.setup_sql) {
-        conn.query_drop(setup)
-            .await
-            .map_err(|error| format!("Failed to restore session variables for export: {error}"))?;
+    if let Some(physical_id) = borrowed_physical_id {
+        if conn.id() != physical_id
+            || state.mysql_client_session_physical_id(&pool_key, &pool, database).await != Some(physical_id)
+        {
+            return Err("MYSQL_CLIENT_SESSION_LOST: The source MySQL session is no longer available for export.".into());
+        }
+    } else {
+        if let Some(catalog) = catalog {
+            // The database name may exist only in this catalog. Select the catalog first, as in normal queries.
+            let context_result = wait_for_result_opt(
+                cancel_token.clone(),
+                operation_budget.query_timeout,
+                crate::db::mysql::apply_catalog_database_context(&mut conn, catalog_dialect, Some(catalog), database),
+            )
+            .await;
+            if let Err(error) = context_result {
+                if stream_export_was_cancelled(
+                    &error,
+                    cancel_token.as_ref().is_some_and(|token| token.is_cancelled()),
+                    is_export_cancelled(&request.export_id).await,
+                ) {
+                    on_progress(progress(
+                        request,
+                        rows_exported,
+                        ExportStatus::Cancelled,
+                        Some("Export cancelled".to_string()),
+                    ));
+                    return Ok(true);
+                }
+                return Err(error);
+            }
+        }
+        for setup in mysql_user_variable_setup_sql(&request.setup_sql) {
+            conn.query_drop(setup)
+                .await
+                .map_err(|error| format!("Failed to restore session variables for export: {error}"))?;
+        }
     }
     let mysql_connection_id = conn.id();
     let kill_opts = conn.opts().clone();
-    if let Some(execution_id) = request.execution_id.clone() {
+    if let Some(execution_id) = request.execution_id.clone().filter(|_| borrowed_physical_id.is_none()) {
         let interrupt_kill_opts = kill_opts.clone();
         let kill_timeout = operation_budget.checkout_timeout;
         state.running_queries.register_interrupt(&execution_id, move || {
@@ -1936,7 +2080,7 @@ async fn try_export_mysql_query_result_stream(
 
     let progress_clock = Arc::new(StreamProgressClock::new());
     let progress_clock_for_stream = progress_clock.clone();
-    let stream_future = crate::db::mysql::stream_query_result_on_conn(
+    let stream_future = crate::db::mysql::stream_query_result_on_conn_with_data_charset(
         &mut conn,
         &request.sql,
         bare,
@@ -1944,6 +2088,7 @@ async fn try_export_mysql_query_result_stream(
         mysql_dialect,
         &export_cancelled,
         format.eq_ignore_ascii_case("sql"),
+        pool.data_charset(),
         |item| {
             if export_cancelled.load(Ordering::SeqCst)
                 || cancel_token.as_ref().is_some_and(|token| token.is_cancelled())
@@ -2025,48 +2170,77 @@ async fn try_export_mysql_query_result_stream(
             Ok(())
         },
     );
+    let stream_started = AtomicBool::new(false);
+    let mut stream_future = Box::pin(
+        async {
+            stream_started.store(true, Ordering::Relaxed);
+            stream_future.await
+        }
+        .fuse(),
+    );
     let timeout_error =
         format!("Query timed out after {} seconds", query_timeout.map_or(0, |timeout| timeout.as_secs()));
     let stream_result = await_stream_with_progress_timeout(
-        stream_future,
+        stream_future.as_mut(),
         query_timeout,
         progress_clock,
         cancel_token.as_ref(),
         timeout_error.clone(),
     )
     .await;
-    if stream_result.as_ref().is_err_and(|error| error == &timeout_error) {
+    let canceled = stream_result.is_err()
+        && (export_cancelled.load(Ordering::SeqCst)
+            || cancel_token.as_ref().is_some_and(|token| token.is_cancelled())
+            || is_export_cancelled(&request.export_id).await);
+    // Kill a borrowed session's query synchronously so the cancellation cannot
+    // reach the next query that checks out this connection after the export.
+    if stream_started.load(Ordering::Relaxed)
+        && stream_result.as_ref().is_err_and(|error| {
+            error == &timeout_error || (borrowed_physical_id.is_some() && (canceled || error == QUERY_CANCELED))
+        })
+    {
         let _ =
             crate::db::mysql::kill_query_with_opts(kill_opts, mysql_connection_id, operation_budget.checkout_timeout)
                 .await;
+        if borrowed_physical_id.is_some() && !stream_future.is_terminated() {
+            // Let the interrupted driver operation consume its response. Dropping
+            // it while reading a packet can strand the live session.
+            let _ = tokio::time::timeout(operation_budget.cleanup_timeout, stream_future.as_mut()).await;
+        }
     }
+    drop(stream_future);
     watcher_done.cancel();
 
     if let Err(error) = stream_result {
         // A timed-out, cancelled, or failed MySQL result stream may leave an
         // incomplete protocol packet on the connection. Explicitly disconnect
         // it so mysql_async cannot recycle the poisoned connection into the pool.
-        match disconnect_with_timeout(conn, operation_budget.cleanup_timeout, |conn| async move {
-            conn.disconnect().await.map_err(|error| error.to_string())
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(disconnect_error)) => {
-                log::warn!(
-                    "Failed to disconnect MySQL export connection {mysql_connection_id} after stream error: {disconnect_error}"
-                );
-            }
-            Err(_) => {
-                log::warn!("Timed out disconnecting MySQL export connection {mysql_connection_id} after stream error");
+        let reusable_source = borrowed_physical_id.is_some()
+            && (!stream_started.load(Ordering::Relaxed)
+                || tokio::time::timeout(operation_budget.cleanup_timeout, conn.ping())
+                    .await
+                    .is_ok_and(|ping| !ping.is_err_and(|error| error.is_fatal())));
+        if !reusable_source {
+            match disconnect_with_timeout(conn, operation_budget.cleanup_timeout, |conn| async move {
+                conn.disconnect().await.map_err(|error| error.to_string())
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(disconnect_error)) => {
+                    log::warn!(
+                        "Failed to disconnect MySQL export connection {mysql_connection_id} after stream error: {disconnect_error}"
+                    );
+                }
+                Err(_) => {
+                    log::warn!(
+                        "Timed out disconnecting MySQL export connection {mysql_connection_id} after stream error"
+                    );
+                }
             }
         }
 
-        if error == QUERY_CANCELED
-            || export_cancelled.load(Ordering::SeqCst)
-            || cancel_token.as_ref().is_some_and(|token| token.is_cancelled())
-            || is_export_cancelled(&request.export_id).await
-        {
+        if error == QUERY_CANCELED || canceled {
             on_progress(progress(
                 request,
                 rows_exported,
@@ -2159,7 +2333,9 @@ async fn try_export_clickhouse_query_result_stream(
     let mut text_file = if format == "csv" || format == "txt" {
         let mut file =
             BufWriter::new(File::create(&request.file_path).map_err(|e| format!("Failed to create file: {e}"))?);
-        file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+        if format != "csv" || !request.csv_without_bom {
+            file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+        }
         Some(file)
     } else {
         None
@@ -2347,7 +2523,9 @@ async fn try_export_sqlserver_query_result_stream(
     let mut text_file = if format == "csv" || format == "txt" {
         let mut file =
             BufWriter::new(File::create(&request.file_path).map_err(|e| format!("Failed to create file: {e}"))?);
-        file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+        if format != "csv" || !request.csv_without_bom {
+            file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+        }
         Some(file)
     } else {
         None
@@ -2699,9 +2877,11 @@ mod tests {
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             identifier_quote: None,
             insert_mode: SqlInsertMode::Batch,
             csv_quote_mode: Default::default(),
+            csv_without_bom: false,
             null_literal: String::new(),
             primary_key_mode: DataGridPrimaryKeyMode::Include,
             primary_keys: Vec::new(),
@@ -2793,9 +2973,11 @@ mod tests {
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             identifier_quote: None,
             insert_mode: Default::default(),
             csv_quote_mode: Default::default(),
+            csv_without_bom: false,
             null_literal: String::new(),
             primary_key_mode: DataGridPrimaryKeyMode::ExcludeAll,
             primary_keys: vec!["id".to_string()],
@@ -2885,20 +3067,26 @@ mod tests {
     }
 
     #[test]
-    fn mysql_setup_replays_only_literal_user_variable_assignments() {
+    fn mysql_setup_replays_only_supported_user_variable_assignments() {
+        let start = "SET @start_time = UNIX_TIMESTAMP(STR_TO_DATE('2026-11-01', '%Y-%m-%d'))";
+        let end = "SET @end_time = unix_timestamp(str_to_date('2026-12-01', '%Y-%m-%d'))";
         let setup = vec![
             "SET @ID = '123'".to_string(),
             "SET @a = 1, @b = -2".to_string(),
+            start.to_string(),
+            end.to_string(),
             "UPDATE orders SET status = 'x'".to_string(),
             "SET @@session.sql_mode = ''".to_string(),
             "SET SESSION wait_timeout = 10".to_string(),
             "SET @n = (SELECT COUNT(*) FROM orders)".to_string(),
-            "SET @f = my_function()".to_string(),
+            "SET @n = UNIX_TIMESTAMP((SELECT MAX(ts) FROM orders))".to_string(),
+            "SET @n = UNIX_TIMESTAMP(@other)".to_string(),
+            "SET @n = UNIX_TIMESTAMP()".to_string(),
+            "SET @n = UNIX_TIMESTAMP(my_function())".to_string(),
+            "SET @n = app.UNIX_TIMESTAMP('2026-11-01')".to_string(),
+            "SET @n = 1 /*! + SLEEP(1) */".to_string(),
         ];
-        assert_eq!(
-            mysql_user_variable_setup_sql(&setup),
-            vec!["SET @ID = '123'".to_string(), "SET @a = 1, @b = -2".to_string()]
-        );
+        assert_eq!(mysql_user_variable_setup_sql(&setup), ["SET @ID = '123'", "SET @a = 1, @b = -2", start, end]);
         assert!(mysql_user_variable_setup_sql(&[]).is_empty());
     }
 
@@ -2957,6 +3145,7 @@ mod tests {
             execution_id: None,
             date_time_format: None,
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             export_table_name: None,
             export_schema: None,
@@ -2967,6 +3156,7 @@ mod tests {
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             identifier_quote: None,
             primary_key_mode: DataGridPrimaryKeyMode::Include,
             primary_keys: Vec::new(),
@@ -3163,6 +3353,29 @@ mod tests {
     }
 
     #[test]
+    fn manual_transaction_export_reports_the_transaction_instead_of_the_query_shape() {
+        let mut req = request("csv", None, None);
+        req.database_type = DatabaseType::OceanbaseOracle;
+        req.sql = "SELECT * FROM users; SELECT 1".to_string();
+        req.query_base_sql = req.sql.clone();
+        // The frontend keeps use_agent_cursor set; the backend drops it for a
+        // manual transaction, which is what surfaces the error.
+        req.use_agent_cursor = true;
+        req.txn_session_id = Some("txn-1".to_string());
+
+        assert_eq!(
+            streaming_pagination_preflight_error(&req, 100, false, false, false),
+            Some(STREAMING_PAGINATION_UNSUPPORTED_IN_TRANSACTION_ERROR)
+        );
+
+        req.txn_session_id = None;
+        assert_eq!(
+            streaming_pagination_preflight_error(&req, 100, false, false, false),
+            Some(STREAMING_PAGINATION_UNSUPPORTED_ERROR)
+        );
+    }
+
+    #[test]
     fn agent_cursor_export_keeps_unrewritable_fallback_for_other_databases() {
         let mut req = request("csv", None, None);
         req.database_type = DatabaseType::Oracle;
@@ -3215,12 +3428,12 @@ mod tests {
         assert!(!supports_streaming_offset_pagination(&req, 1000));
         assert_eq!(streaming_pagination_preflight_error(&req, 1000, false, false, cursor), None);
 
-        // The pre-fix policy disabled the cursor for every transactional export,
-        // which is exactly how the user's query produced the reported error.
-        let pre_fix_use_agent_cursor = req.use_agent_cursor && req.txn_session_id.is_none();
+        // Without a usable cursor the manual transaction gets the
+        // transaction-specific guidance instead of the generic query-shape error.
+        let no_cursor = req.use_agent_cursor && req.txn_session_id.is_none();
         assert_eq!(
-            streaming_pagination_preflight_error(&req, 1000, false, false, pre_fix_use_agent_cursor),
-            Some(STREAMING_PAGINATION_UNSUPPORTED_ERROR)
+            streaming_pagination_preflight_error(&req, 1000, false, false, no_cursor),
+            Some(STREAMING_PAGINATION_UNSUPPORTED_IN_TRANSACTION_ERROR)
         );
 
         // A native/external transaction connection has no result cursor: keep the
@@ -3229,7 +3442,7 @@ mod tests {
         assert!(!cursor);
         assert_eq!(
             streaming_pagination_preflight_error(&req, 1000, false, false, cursor),
-            Some(STREAMING_PAGINATION_UNSUPPORTED_ERROR)
+            Some(STREAMING_PAGINATION_UNSUPPORTED_IN_TRANSACTION_ERROR)
         );
 
         // Drivers without an Agent cursor still get the honest error.
@@ -3238,7 +3451,7 @@ mod tests {
         assert!(!cursor);
         assert_eq!(
             streaming_pagination_preflight_error(&req, 1000, false, false, cursor),
-            Some(STREAMING_PAGINATION_UNSUPPORTED_ERROR)
+            Some(STREAMING_PAGINATION_UNSUPPORTED_IN_TRANSACTION_ERROR)
         );
     }
 
@@ -3285,11 +3498,12 @@ mod tests {
         assert_eq!(streaming_pagination_preflight_error(&req, 2000, false, true, false), None);
 
         // A page size smaller than the bound keeps the normal pagination path
-        // (and the honest error when neither cursor nor rewrite is available).
+        // (and the transaction-specific error when neither cursor nor rewrite
+        // is available inside the open transaction).
         assert_eq!(single_execution_page_limit(&req, 1000), None);
         assert_eq!(
             streaming_pagination_preflight_error(&req, 1000, false, false, false),
-            Some(STREAMING_PAGINATION_UNSUPPORTED_ERROR)
+            Some(STREAMING_PAGINATION_UNSUPPORTED_IN_TRANSACTION_ERROR)
         );
 
         // The export row limit caps the single execution.
@@ -3605,6 +3819,8 @@ mod tests {
             use_agent_cursor: false,
             first_page_uses_actual_sql: true,
             execution_hint: None,
+            server_version: None,
+            server_comment: None,
         });
         assert_eq!(
             plan1.page_sql.as_deref(),
@@ -3619,6 +3835,8 @@ mod tests {
             use_agent_cursor: false,
             first_page_uses_actual_sql: true,
             execution_hint: None,
+            server_version: None,
+            server_comment: None,
         });
         assert_eq!(
             plan2.page_sql.as_deref(),

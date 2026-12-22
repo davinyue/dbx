@@ -64,6 +64,8 @@ pub struct TableExportRequest {
     pub insert_dialect: SqlInsertDialect,
     #[serde(default)]
     pub csv_quote_mode: CsvQuoteMode,
+    #[serde(default)]
+    pub csv_without_bom: bool,
     /// CSV 里 NULL 写成什么。默认 `\N`；空字符串表示关闭该字面量，
     /// 退回「NULL 写成空字段」的旧行为（此时 NULL 与空字符串在文件里无法区分）。
     #[serde(default = "dbx_formats::csv_export::default_csv_null_literal")]
@@ -105,6 +107,8 @@ pub struct TableExportRequest {
     /// comments on row 2, data from row 3) instead of overriding headers.
     #[serde(default)]
     pub header_comment_rows: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bigint_as_text: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_filter: Option<bool>,
     /// SQL format only: when set, the export is packaged as a `.zip` archive
@@ -186,13 +190,25 @@ fn write_table_text_rows<W: Write>(
     file.write_all(buffer.as_bytes()).map_err(|error| format!("Failed to write export rows: {error}"))
 }
 
-fn export_column_types(request: &TableExportRequest) -> Vec<String> {
-    request
-        .column_types
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .map(|column_type| column_type.clone().unwrap_or_default())
+fn export_column_types(request: &TableExportRequest, resolved_types: &[Option<String>]) -> Vec<String> {
+    if request.bigint_as_text {
+        return resolved_types.iter().map(|kind| kind.clone().unwrap_or_default()).collect();
+    }
+    let requested = request.column_types.as_deref().unwrap_or_default();
+    (0..requested.len().max(resolved_types.len()))
+        .map(|index| {
+            let kind = requested.get(index).and_then(Option::as_deref).unwrap_or_default();
+            // Sidebar exports can rely on schema metadata instead of supplying types.
+            if kind.is_empty()
+                && resolved_types
+                    .get(index)
+                    .and_then(Option::as_deref)
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("bytea"))
+            {
+                return "bytea".to_string();
+            }
+            kind.to_string()
+        })
         .collect()
 }
 
@@ -735,6 +751,7 @@ async fn fetch_table_export_batch(
     }
     if *table_read_completed {
         return Ok(QueryResult {
+            raw_key_cells: Vec::new(),
             columns: col_names.to_vec(),
             column_types: Vec::new(),
             deferred_large_value_cells: Vec::new(),
@@ -1015,7 +1032,11 @@ async fn close_table_export_cursor_if_open(
     }
 }
 
-async fn start_export_cancel_watcher(export_id: String, cancelled: Arc<AtomicBool>, token: CancellationToken) {
+pub(crate) async fn start_export_cancel_watcher(
+    export_id: String,
+    cancelled: Arc<AtomicBool>,
+    token: CancellationToken,
+) {
     loop {
         if is_export_cancelled(&export_id).await {
             cancelled.store(true, Ordering::SeqCst);
@@ -1026,7 +1047,7 @@ async fn start_export_cancel_watcher(export_id: String, cancelled: Arc<AtomicBoo
     }
 }
 
-async fn stream_native_table_rows(
+pub(crate) async fn stream_native_table_rows(
     state: &AppState,
     pool_key: &str,
     db_type: &DatabaseType,
@@ -1036,9 +1057,23 @@ async fn stream_native_table_rows(
     cancel_token: CancellationToken,
     on_row: impl FnMut(&[Value]) -> Result<(), String>,
 ) -> Result<bool, String> {
-    let pool_handle = state.pool_handle(pool_key).await;
-    match pool_handle.as_ref() {
-        Some(PoolKind::Mysql(pool, mode)) => {
+    let Some(pool_handle) = state.pool_handle(pool_key).await else {
+        return Ok(false);
+    };
+    stream_native_table_rows_on_pool(&pool_handle, db_type, sql, row_limit, cancelled, cancel_token, on_row).await
+}
+
+pub(crate) async fn stream_native_table_rows_on_pool(
+    pool_handle: &PoolKind,
+    db_type: &DatabaseType,
+    sql: &str,
+    row_limit: Option<usize>,
+    cancelled: &AtomicBool,
+    cancel_token: CancellationToken,
+    on_row: impl FnMut(&[Value]) -> Result<(), String>,
+) -> Result<bool, String> {
+    match pool_handle {
+        PoolKind::Mysql(pool, mode) => {
             let pool = pool.clone();
             let bare = *mode == MysqlMode::Bare;
             crate::db::mysql::stream_query_rows(
@@ -1053,12 +1088,12 @@ async fn stream_native_table_rows(
             .await?;
             Ok(true)
         }
-        Some(PoolKind::Postgres(pool)) => {
+        PoolKind::Postgres(pool) => {
             let pool = pool.clone();
             crate::db::postgres::stream_query_rows(&pool, sql, row_limit, cancelled, on_row).await?;
             Ok(true)
         }
-        Some(PoolKind::SqlServer(client)) => {
+        PoolKind::SqlServer(client) => {
             let client = client.clone();
             let mut on_row = on_row;
             let mut client = client.lock().await;
@@ -1191,7 +1226,9 @@ async fn try_export_native_table_stream(
             let mut file = BufWriter::new(
                 std::fs::File::create(&request.file_path).map_err(|e| format!("Failed to create file: {e}"))?,
             );
-            file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+            if !request.csv_without_bom {
+                file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+            }
             let header = format_csv_with_options(
                 col_names,
                 &[],
@@ -1296,7 +1333,7 @@ async fn try_export_native_table_stream(
             result
         }
         "xlsx" => {
-            let xlsx_column_types = export_column_types(request);
+            let xlsx_column_types = export_column_types(request, column_types);
             let column_comments: Vec<Option<String>> = request.column_comments.clone().unwrap_or_default();
             let xlsx_file =
                 std::fs::File::create(&request.file_path).map_err(|e| format!("Failed to create XLSX file: {e}"))?;
@@ -1311,7 +1348,8 @@ async fn try_export_native_table_stream(
                 request.numeric_column_right_align,
                 request.auto_filter.unwrap_or(true),
                 request.header_comment_rows,
-            )?;
+            )?
+            .with_bigint_as_text(request.bigint_as_text);
             let result = stream_native_table_rows(
                 state,
                 pool_key,
@@ -1608,6 +1646,11 @@ async fn export_table_data_with_cleanup(
     on_progress: impl Fn(TableExportProgress),
     report_completion: bool,
 ) -> ExportCompletion {
+    if let Err(error) =
+        crate::query::mysql_data_charset_policy::check_export(state, &request.connection_id, &request.format).await
+    {
+        return ExportCompletion { result: Err(error), cleanup: Ok(()) };
+    }
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_token = CancellationToken::new();
     let cancel_watcher =
@@ -1713,7 +1756,13 @@ async fn export_table_data_core_inner(
             request.column_types.as_deref(),
             request.primary_keys.as_deref(),
         );
-        let (column_types, column_extras) = if requested_sql_export_needs_column_metadata(db_type, &request.format) {
+        let xlsx_needs_types = request.bigint_as_text
+            && request.format.eq_ignore_ascii_case("xlsx")
+            && (requested_column_types.len() != col_names.len()
+                || requested_column_types.iter().any(|column_type| column_type.as_deref().is_none_or(str::is_empty)));
+        let needs_column_metadata =
+            requested_sql_export_needs_column_metadata(db_type, &request.format) || xlsx_needs_types;
+        let (column_types, column_extras) = if needs_column_metadata {
             let table_columns = crate::schema::get_columns_core(
                 state,
                 &request.connection_id,
@@ -1927,7 +1976,9 @@ async fn export_table_data_core_inner(
     match request.format.to_lowercase().as_str() {
         "csv" => {
             // Write UTF-8 BOM
-            file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+            if !request.csv_without_bom {
+                file.write_all(b"\xEF\xBB\xBF").map_err(|e| format!("Failed to write BOM: {e}"))?;
+            }
 
             let mut is_first_batch = true;
 
@@ -2131,7 +2182,7 @@ async fn export_table_data_core_inner(
             }
         }
         "xlsx" => {
-            let xlsx_column_types = export_column_types(request);
+            let xlsx_column_types = export_column_types(request, &column_types);
             let column_comments: Vec<Option<String>> = request.column_comments.clone().unwrap_or_default();
             // Create a dedicated file handle for the streaming XLSX writer
             // instead of cloning the outer BufWriter's handle.  This avoids
@@ -2149,7 +2200,8 @@ async fn export_table_data_core_inner(
                 request.numeric_column_right_align,
                 request.auto_filter.unwrap_or(true),
                 request.header_comment_rows,
-            )?;
+            )?
+            .with_bigint_as_text(request.bigint_as_text);
 
             loop {
                 // Check cancellation between batches
@@ -2858,11 +2910,13 @@ mod tests {
             row_limit,
             date_time_format: None,
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             numeric_column_right_align: false,
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3016,6 +3070,7 @@ mod tests {
             insert_mode: Default::default(),
             insert_dialect: Default::default(),
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             primary_key_mode: DataGridPrimaryKeyMode::Include,
             columns: None,
@@ -3033,6 +3088,7 @@ mod tests {
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3201,11 +3257,13 @@ mod tests {
             row_limit: None,
             date_time_format: None,
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             numeric_column_right_align: false,
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3269,11 +3327,13 @@ mod tests {
             row_limit: None,
             date_time_format: None,
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             numeric_column_right_align: false,
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3313,11 +3373,13 @@ mod tests {
             row_limit: None,
             date_time_format: None,
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             numeric_column_right_align: false,
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3352,11 +3414,13 @@ mod tests {
             row_limit: None,
             date_time_format: None,
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             numeric_column_right_align: false,
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3399,11 +3463,13 @@ mod tests {
             row_limit: None,
             date_time_format: None,
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             numeric_column_right_align: false,
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3458,11 +3524,13 @@ mod tests {
             row_limit: Some(1000),
             date_time_format: None,
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             numeric_column_right_align: false,
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3511,11 +3579,13 @@ mod tests {
             row_limit: None,
             date_time_format: None,
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             numeric_column_right_align: false,
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3592,11 +3662,13 @@ mod tests {
             row_limit: None,
             date_time_format: None,
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             numeric_column_right_align: false,
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3655,11 +3727,13 @@ mod tests {
             row_limit: None,
             date_time_format: None,
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             numeric_column_right_align: false,
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3720,11 +3794,13 @@ mod tests {
             row_limit: None,
             date_time_format: None,
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             numeric_column_right_align: false,
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3765,6 +3841,7 @@ mod tests {
             insert_mode: Default::default(),
             insert_dialect: Default::default(),
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             columns: None,
             selected_columns: None,
@@ -3782,6 +3859,7 @@ mod tests {
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: None,
         };
@@ -3811,6 +3889,7 @@ mod tests {
             insert_mode: Default::default(),
             insert_dialect: Default::default(),
             csv_quote_mode: CsvQuoteMode::All,
+            csv_without_bom: false,
             null_literal: String::new(),
             columns: None,
             selected_columns: None,
@@ -3828,6 +3907,7 @@ mod tests {
             column_comments: None,
             auto_filter: None,
             header_comment_rows: false,
+            bigint_as_text: false,
             split_max_mb: None,
             omit_database_qualifier: Some(true),
         };

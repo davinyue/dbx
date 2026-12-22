@@ -35,11 +35,11 @@ const JDBC_DIALECT_MATCHERS: Array<{ type: DatabaseType; patterns: RegExp[] }> =
   { type: "hive", patterns: [/inceptor/i, /\bapache\s+hive\b/i, /org\.apache\.hive\.jdbc\.HiveDriver/i, /hive-jdbc/i] },
   { type: "mysql", patterns: [/jdbc:mysql:/i, /mysql/i, /mariadb/i, /hive2/i] },
   { type: "gaussdb", patterns: [/jdbc:gaussdb:/i, /com\.huawei\.gaussdb/i, /gaussdb/i] },
-  { type: "dameng", patterns: [/jdbc:dm:/i, /dm\.jdbc\.driver/i, /dameng/i] },
+  { type: "dameng", patterns: [/jdbc:dm\d*:/i, /dm\d*\.jdbc\.driver/i, /dameng/i] },
   { type: "opengauss", patterns: [/jdbc:opengauss:/i, /org\.opengauss/i, /opengauss/i] },
   { type: "postgres", patterns: [/jdbc:postgresql:/i, /postgres/i] },
   { type: "sqlserver", patterns: [/jdbc:sqlserver:/i, /sqlserver/i, /mssql/i] },
-  { type: "oracle", patterns: [/jdbc:oracle:/i, /oracle/i] },
+  { type: "oracle", patterns: [/jdbc:oracle:/i, /oracle/i, /ojdbc/i] },
   { type: "clickhouse", patterns: [/jdbc:clickhouse:/i, /clickhouse/i] },
   { type: "tdengine", patterns: [/jdbc:taos(?:-rs|-ws)?:/i, /taosdata/i, /tdengine/i] },
   { type: "h2", patterns: [/jdbc:h2:/i, /\bh2\b/i] },
@@ -61,12 +61,17 @@ export function inferJdbcDialect(connection?: JdbcDialectConnection): DatabaseTy
   if (!connection || connection.db_type !== "jdbc") return undefined;
   if (isGbase8sProfile(connection.driver_profile)) return undefined;
   const connectionString = connection.connection_string?.trim() ?? "";
-  if (isSavedCredential(connectionString) && connection.jdbc_dialect === "oceanbase-oracle") return "oceanbase-oracle";
+  if (isSavedCredential(connectionString)) {
+    if (connection.jdbc_dialect === "oceanbase-oracle") return "oceanbase-oracle";
+    if (connection.jdbc_dialect === "oracle") return "oracle";
+  }
   if (/^jdbc:oceanbase:oracle:\/\//i.test(connectionString)) return "oceanbase-oracle";
+  if (/^jdbc:oracle:/i.test(connectionString)) return "oracle";
   const haystack = [connection.driver_profile, connection.driver_label, connection.connection_string, connection.jdbc_driver_class, ...(connection.jdbc_driver_paths ?? []), connection.database_info?.productName, connection.database_info?.serverComment, connection.database_info?.driverName]
     .filter(Boolean)
     .join("\n");
   if (!haystack) return undefined;
+  if (/clickhouse/i.test(haystack)) return "clickhouse";
   return JDBC_DIALECT_MATCHERS.find((matcher) => matcher.patterns.some((pattern) => pattern.test(haystack)))?.type;
 }
 
@@ -154,6 +159,11 @@ export function connectionShouldLoadIdentifierQuote(connection: JdbcDialectConne
   if (connection.db_type === "spanner") return true;
   if (gaussdbIdentifierQuoteStyle(connection) !== "auto") return false;
   if (connection.db_type === "gaussdb") return true;
+  // openGauss inherits the database compatibility mode for identifier quoting:
+  // MySQL-compatible (B) databases only accept backticks, while A/PG modes use
+  // double quotes. The backend probes `pg_database.datcompatibility`, so fetch
+  // the reported quote instead of assuming the PostgreSQL default.
+  if (connection.db_type === "opengauss") return true;
   if (connection.db_type !== "jdbc") return false;
   const dialect = inferJdbcDialect(connection);
   return dialect === "jdbc" || ["gaussdb", "opengauss", "postgres"].includes(dialect ?? "");
@@ -251,6 +261,17 @@ export function sqlSnippetDatabaseTypeForConnection(connection?: JdbcDialectConn
   const kingbaseType = kingbaseSqlDatabaseType(connection);
   if (kingbaseType) return kingbaseType;
   return effectiveDatabaseTypeForConnection(connection);
+}
+
+/**
+ * Identifier-folding dialect used when deciding whether "Quote identifiers in
+ * generated SQL" off can leave a name bare (#17260). Kingbase compatibility
+ * modes fold identifiers like their dialect (Oracle mode folds to uppercase;
+ * a bare `T_USER` resolves, so quoting it is unnecessary), while the physical
+ * connection type stays `kingbase` for metadata, transport and capabilities.
+ */
+export function quoteFoldingDatabaseTypeForConnection(connection?: JdbcDialectConnection): DatabaseType | undefined {
+  return kingbaseSqlDatabaseType(connection) ?? effectiveDatabaseTypeForConnection(connection);
 }
 
 /** SQL syntax only: never use this mapping for transport, catalogs or capabilities. */

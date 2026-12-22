@@ -5,6 +5,7 @@ import { isNumericColumnType, isUuidColumnType, resolveDataGridTypeVisualKind } 
 import { isBooleanColumnType } from "@/lib/dataGrid/dataGridBooleanColumn";
 
 export interface CoerceDataGridCellValueOptions {
+  binaryFileImport?: boolean;
   value: string;
   oldValue: GridCellValue | undefined;
   databaseType: DatabaseType | undefined;
@@ -24,6 +25,8 @@ let cachedRuntimeNumberFormat: NumericInputNumberFormat | undefined;
 
 export function coerceDataGridCellValue(options: CoerceDataGridCellValueOptions): GridCellValue {
   const { value, oldValue } = options;
+  // A file is already encoded as hex even when the previous BLOB displayed as UTF-8.
+  if (options.binaryFileImport) return value;
   if (value === "" && options.emptyStringAsNull) return null;
   if (value === "" && oldValue === null && !keepsEmptyStringInColumn(options)) return null;
   const uuidValue = coerceUuidTextValue(options);
@@ -38,6 +41,9 @@ export function coerceDataGridCellValue(options: CoerceDataGridCellValueOptions)
   // the precision checks below so exact values survive as text.
   const useSampledValueType = normalizeDataType(options.columnInfo?.data_type) === "";
   const numericInput = isNumericColumnType(options.columnInfo?.data_type) || (useSampledValueType && typeof oldValue === "number");
+  // A cleared numeric cell is SQL NULL; Number("") and Number(" ") would
+  // otherwise silently turn it into zero (#13755).
+  if (numericInput && value.trim() === "") return null;
   const numericText = normalizeGroupedNumberText(value, options.columnInfo, oldValue, options.numberFormat ?? runtimeNumberFormat());
   // Neo4j INTEGER is always signed 64-bit. Keep its input as text until the
   // Cypher builder validates it, including values outside JavaScript's range.

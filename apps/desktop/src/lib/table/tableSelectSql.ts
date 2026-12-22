@@ -23,6 +23,8 @@ export interface BuildTableSelectSqlOptions {
   tableType?: string;
   primaryKeys?: string[];
   columns?: string[];
+  /** Select exactly `columns` instead of the engine's default projection. For SQL that is read or copied, not for loading table data. */
+  projectColumns?: boolean;
   columnTypes?: string[];
   largeValuePreviewSize?: number;
   fallbackOrderColumns?: string[];
@@ -31,8 +33,8 @@ export interface BuildTableSelectSqlOptions {
   offset?: number;
   useDriverRowOffset?: boolean;
   whereInput?: string;
-  /** Time-series quick-open: inject a rolling `time` window when no WHERE is supplied. */
-  injectDefaultTimeSeriesWhere?: boolean;
+  /** Table-data view: let engines refuse an unbounded scan when no WHERE is supplied. */
+  guardUnboundedScan?: boolean;
   includeRowId?: boolean;
   catalog?: string;
   database?: string;
@@ -40,6 +42,13 @@ export interface BuildTableSelectSqlOptions {
   includeDatabaseName?: boolean;
   /** Omit optional identifier quotes while retaining quotes required by the dialect. */
   quoteIdentifiers?: boolean;
+  /**
+   * Identifier-folding dialect the connection's compatibility mode follows when
+   * deciding which bare names `quoteIdentifiers: false` may leave unquoted
+   * (e.g. Kingbase Oracle mode folds bare identifiers to uppercase, #17260).
+   * Defaults to `databaseType` when absent.
+   */
+  quoteFoldingDatabaseType?: DatabaseType;
 }
 
 const DATABASE_QUALIFIED_TABLE_TYPES = new Set<DatabaseType>(["mysql", "clickhouse", "doris", "starrocks", "goldendb"]);
@@ -91,7 +100,9 @@ function sqlStatementSpans(sql: string, dialectId: string): Array<{ start: numbe
 }
 
 export function quoteTableIdentifier(databaseType: DatabaseType | undefined, name: string): string {
-  if ((databaseType === "gaussdb" || databaseType === "opengauss") && isExplicitlyQuotedSqlIdentifier(name)) return name;
+  // Mirrors Rust `quote_table_identifier`: re-quoting an already delimited name
+  // produced `"""neptune"""` and PostgreSQL rejected it (#14194).
+  if ((databaseType === "gaussdb" || databaseType === "opengauss" || databaseType === "postgres") && isExplicitlyQuotedSqlIdentifier(name)) return name;
   if (databaseType === "iotdb") return name;
   // SOQL has no delimited identifiers — `"Account"` is a string literal there and
   // `SELECT * FROM "Account"` fails with MALFORMED_QUERY. Mirrors the Rust
@@ -202,10 +213,11 @@ function quoteCypherIdentifier(name: string): string {
   return `\`${name.replace(/`/g, "``")}\``;
 }
 
-export function qualifiedTableName(options: Pick<BuildTableSelectSqlOptions, "databaseType" | "driverProfile" | "identifierQuote" | "schema" | "tableName" | "catalog" | "database" | "includeDatabaseName" | "quoteIdentifiers"> & { defaultSchema?: string }): string {
-  const { databaseType, driverProfile, identifierQuote, schema, tableName, catalog, database, includeDatabaseName, quoteIdentifiers, defaultSchema } = options;
-  const quoteTable = (name: string) => (quoteIdentifiers === false ? quoteTableIdentifierIfNeeded(databaseType, name, identifierQuote) : quoteTableIdentifier(databaseType, name));
-  const quoteTableData = (name: string) => (quoteIdentifiers === false ? quoteTableIdentifierIfNeeded(databaseType, name, identifierQuote) : quoteTableDataIdentifier(databaseType, name, identifierQuote));
+export function qualifiedTableName(options: Pick<BuildTableSelectSqlOptions, "databaseType" | "driverProfile" | "identifierQuote" | "schema" | "tableName" | "catalog" | "database" | "includeDatabaseName" | "quoteIdentifiers" | "quoteFoldingDatabaseType"> & { defaultSchema?: string }): string {
+  const { databaseType, driverProfile, identifierQuote, schema, tableName, catalog, database, includeDatabaseName, quoteIdentifiers, defaultSchema, quoteFoldingDatabaseType } = options;
+  const unquotedType = quoteFoldingDatabaseType ?? databaseType;
+  const quoteTable = (name: string) => (quoteIdentifiers === false ? quoteTableIdentifierIfNeeded(unquotedType, name, identifierQuote) : quoteTableIdentifier(databaseType, name));
+  const quoteTableData = (name: string) => (quoteIdentifiers === false ? quoteTableIdentifierIfNeeded(unquotedType, name, identifierQuote) : quoteTableDataIdentifier(databaseType, name, identifierQuote));
   if (databaseType === "gbase8s" || (databaseType === "informix" && driverProfile?.trim().toLowerCase() === "gbase8s")) {
     return quoteTableData(tableName);
   }
@@ -285,7 +297,7 @@ export function qualifiedTableName(options: Pick<BuildTableSelectSqlOptions, "da
     if (databaseType === "sqlserver") {
       const linked = parseSqlServerLinkedSchema(schema);
       if (linked) {
-        return quoteIdentifiers === false ? [linked.server, linked.catalog, linked.schema, tableName].map((name) => quoteTableIdentifierIfNeeded(databaseType, name)).join(".") : sqlServerLinkedTableName(linked, tableName);
+        return quoteIdentifiers === false ? [linked.server, linked.catalog, linked.schema, tableName].map((name) => quoteTableIdentifierIfNeeded(unquotedType, name)).join(".") : sqlServerLinkedTableName(linked, tableName);
       }
       // issue #9262: SQL Server can address every table on the connection as
       // `database.schema.table`, and the setting opts that three-part form in.

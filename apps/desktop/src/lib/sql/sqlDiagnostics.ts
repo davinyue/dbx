@@ -68,16 +68,42 @@ export function parseSqlErrorLocation(message: string): SqlErrorLocation | null 
   return null;
 }
 
+/**
+ * Convert a 1-based line/column counted in Unicode scalar values into a UTF-16
+ * offset. Lines beyond the text are clamped to its end (the position is always
+ * relative to `text`, so this only guards malformed/edge input).
+ */
+export function scalarPositionToUtf16Offset(text: string, line: number, column: number): number {
+  // Stay independent of the tab/store graph so parser workers can use this
+  // conversion. Scan only through the requested column, without a scalar array.
+  let offset = 0;
+  for (let current = 1; current < line; current++) {
+    const newline = text.indexOf("\n", offset);
+    if (newline < 0) return text.length;
+    offset = newline + 1;
+  }
+  for (let current = 1; current < column && offset < text.length && text[offset] !== "\n"; current++) {
+    offset += text.codePointAt(offset)! > 0xffff ? 2 : 1;
+  }
+  return offset;
+}
+
 export function lineColumnToOffset(sql: string, location: SqlErrorLocation): number | null {
-  const lines = sql.split(/\r?\n/);
-  if (location.line < 0 || location.line >= lines.length) return null;
+  if (location.line < 0) return null;
 
   let offset = 0;
   for (let index = 0; index < location.line; index++) {
-    offset += lines[index].length + 1;
+    const nextNewline = sql.indexOf("\n", offset);
+    if (nextNewline === -1) return null;
+    offset = nextNewline + 1;
   }
 
-  return Math.min(offset + location.column, offset + lines[location.line].length);
+  const nextNewline = sql.indexOf("\n", offset);
+  const rawLineEnd = nextNewline === -1 ? sql.length : nextNewline;
+  const lineEnd = rawLineEnd > offset && sql.charCodeAt(rawLineEnd - 1) === 13 ? rawLineEnd - 1 : rawLineEnd;
+  const lineLength = lineEnd - offset;
+
+  return Math.min(offset + Math.max(0, location.column), offset + lineLength);
 }
 
 function oracleInvalidIdentifierRange(sql: string, message: string, position: number): SqlErrorRange | null {

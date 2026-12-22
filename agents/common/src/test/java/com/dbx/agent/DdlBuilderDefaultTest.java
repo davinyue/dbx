@@ -52,4 +52,53 @@ class DdlBuilderDefaultTest {
         Assertions.assertTrue(ddl.contains("(\"customer_id\", \"created_at\")"), ddl);
         Assertions.assertFalse(ddl.contains(" ASC"), "ASC is the default and must stay implicit: " + ddl);
     }
+
+    @Test
+    void spannerSearchIndexesRenderAsCreateSearchIndex() {
+        IndexInfo searchIndex = new IndexInfo(
+            "idx_search", List.of("tokenfull", "tokenngram"), false, false,
+            null, "SEARCH", null, null, null
+        );
+        IndexInfo uniqueIndex = new IndexInfo(
+            "idx_unique", List.of("code"), true, false,
+            null, null, null, null, null
+        );
+
+        String ddl = DdlBuilder.buildTableDdl("root", "demo", List.of(), List.of(searchIndex, uniqueIndex), List.of());
+
+        Assertions.assertTrue(ddl.contains("CREATE SEARCH INDEX \"idx_search\" ON \"root\".\"demo\" (\"tokenfull\", \"tokenngram\");"), ddl);
+        Assertions.assertFalse(ddl.contains("UNIQUE SEARCH"), "Spanner has no CREATE UNIQUE SEARCH INDEX grammar: " + ddl);
+        Assertions.assertFalse(ddl.contains("USING SEARCH"), "Spanner has no CREATE INDEX ... USING clause: " + ddl);
+        Assertions.assertTrue(ddl.contains("CREATE UNIQUE INDEX \"idx_unique\""), ddl);
+    }
+
+    @Test
+    void inlineCommentsRenderMySqlStyleClausesWithoutCommentOnStatements() {
+        ColumnInfo id = new ColumnInfo("id", "INT", false, null, true, null, "order's 主键", null, null, null);
+        ColumnInfo note = new ColumnInfo("note", "VARCHAR", true, null, false, null, "   ", null, null, 64);
+
+        String ddl = DdlBuilder.buildTableDdl(
+            "app`db",
+            "orders`tab",
+            List.of(id, note),
+            List.of(),
+            List.of(),
+            List.of(),
+            true,
+            true,
+            "table's 注释",
+            false,
+            true
+        );
+
+        Assertions.assertEquals(
+            "CREATE TABLE `app``db`.`orders``tab` (\n"
+                + "  `id` INT NOT NULL COMMENT 'order''s 主键',\n"
+                + "  `note` VARCHAR(64),\n"
+                + "  PRIMARY KEY (`id`)\n"
+                + ") COMMENT='table''s 注释';\n",
+            ddl
+        );
+        Assertions.assertFalse(ddl.contains("COMMENT ON"), ddl);
+    }
 }

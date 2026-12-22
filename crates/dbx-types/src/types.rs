@@ -423,6 +423,8 @@ pub enum CompletionAssistantCandidateKind {
     Table,
     #[serde(alias = "VIEW")]
     View,
+    #[serde(alias = "MATERIALIZED_VIEW")]
+    MaterializedView,
     #[serde(alias = "PROCEDURE")]
     Procedure,
     #[serde(alias = "FUNCTION")]
@@ -488,6 +490,7 @@ pub struct CompletionAssistantResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SpatialColumn {
     /// Zero-based index into `QueryResult.columns`.
     pub column_index: usize,
@@ -600,6 +603,35 @@ pub struct LargeValueCell {
     /// Opaque original-result locator. Absent for legacy preview/re-query drivers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_ref: Option<String>,
+    /// A server-truncated carrier cannot be strictly decoded until explicitly
+    /// fetching the complete value. The preview is not presentation data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_decode: Option<bool>,
+}
+
+/// Original, complete key cells retained before presentation-only decoding.
+/// These are internal read locators, never inverse-encoded displayed values.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct OriginalKeyCell {
+    pub row_index: usize,
+    pub column_index: usize,
+    pub value: serde_json::Value,
+}
+
+impl Serialize for OriginalKeyCell {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("OriginalKeyCell", 3)?;
+        state.serialize_field("row_index", &self.row_index)?;
+        state.serialize_field("column_index", &self.column_index)?;
+        // Original locators already use the driver's lossless representation
+        // (MySQL DECIMAL/BIGINT are strings), not the display column's type.
+        state.serialize_field("value", &JsSafeCell(&self.value, None))?;
+        state.end()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -629,6 +661,10 @@ pub struct QueryResult {
     pub spatial_values: Vec<Vec<Option<u32>>>,
     #[serde(default, deserialize_with = "deserialize_vec_or_default")]
     pub rows: Vec<Vec<serde_json::Value>>,
+    /// Sparse original key values for internal full-value reads. Empty means
+    /// no authoritative locator metadata, not permission to guess decoded keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_key_cells: Vec<OriginalKeyCell>,
     pub affected_rows: u64,
     pub execution_time_ms: u128,
     /// OceanBase SQL Audit EXECUTE_TIME in microseconds. Absent when the
@@ -677,6 +713,7 @@ impl Serialize for QueryResult {
         let field_count = 9
             + usize::from(!self.spatial_columns.is_empty())
             + usize::from(!self.spatial_values.is_empty())
+            + usize::from(!self.raw_key_cells.is_empty())
             + usize::from(self.elasticsearch_raw_body.is_some())
             + usize::from(self.server_execute_time_us.is_some())
             + usize::from(self.query_timings_ms.is_some())
@@ -692,6 +729,9 @@ impl Serialize for QueryResult {
             state.serialize_field("spatial_values", &self.spatial_values)?;
         }
         state.serialize_field("rows", &JsSafeRows(&self.rows, &self.column_types))?;
+        if !self.raw_key_cells.is_empty() {
+            state.serialize_field("raw_key_cells", &self.raw_key_cells)?;
+        }
         state.serialize_field("affected_rows", &self.affected_rows)?;
         state.serialize_field("execution_time_ms", &self.execution_time_ms)?;
         if let Some(server_execute_time_us) = &self.server_execute_time_us {
@@ -803,6 +843,27 @@ impl Serialize for JsSafeCell<'_> {
     }
 }
 
+/// Applies the [`QueryResult`] cell guarantee to one value of another payload.
+/// Such payloads carry no column types, so every number is checked as an exact
+/// decimal.
+pub fn serialize_js_safe_value<S>(value: &serde_json::Value, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    JsSafeCell(value, Some("decimal")).serialize(serializer)
+}
+
+/// [`serialize_js_safe_value`] for a map of column names to values.
+pub fn serialize_js_safe_map<S>(
+    values: &std::collections::HashMap<String, serde_json::Value>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.collect_map(values.iter().map(|(name, value)| (name, JsSafeCell(value, Some("decimal")))))
+}
+
 fn is_exact_decimal_type(data_type: &str) -> bool {
     let normalized = data_type.trim().to_ascii_lowercase();
     let normalized = normalized.strip_suffix(" unsigned").unwrap_or(&normalized).trim_end();
@@ -841,8 +902,11 @@ fn decimal_round_trips_through_f64(value: &str) -> bool {
     if !number.is_finite() || (number == 0.0 && canonical_decimal(value).is_some_and(|decimal| decimal.digits != "0")) {
         return false;
     }
+    // `f64::to_string` breaks ties differently from JavaScript: 753268957896739.25
+    // prints as ...39.3 here and as ...39.2 there.
+    let Some(number) = serde_json::Number::from_f64(number) else { return false };
     canonical_decimal(value)
-        .is_some_and(|original| canonical_decimal(&number.to_string()).is_some_and(|round_trip| original == round_trip))
+        .is_some_and(|original| canonical_decimal(number.as_str()).is_some_and(|round_trip| original == round_trip))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1041,6 +1105,8 @@ pub struct PartitionInfo {
     pub partition_type: String,
     pub partition_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_rows: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_partition_type: Option<String>,
@@ -1149,6 +1215,68 @@ pub struct PgTablePartitioning {
     /// to gate `DETACH PARTITION CONCURRENTLY` (PostgreSQL 14+).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_version_num: Option<i32>,
+}
+
+/// One row of Doris `SHOW PARTITIONS FROM db.table`.
+///
+/// Doris adds columns over time; every field is optional except the partition
+/// name so a newer server cannot break older clients. Values are read by column
+/// name, never by position.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DorisPartitionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_id: Option<i64>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_version_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribution_key: Option<String>,
+    /// Parsed integer when `Buckets` is numeric; `None` for `AUTO` / composite text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckets: Option<u32>,
+    /// Raw `Buckets` text, kept so `AUTO` and `1/3` forms stay diagnosable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckets_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_num: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_medium: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_mutable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_in_memory: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_allocation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_consistency_check_time: Option<String>,
+}
+
+/// Result of the read-only Doris partition listing.
+///
+/// `supported = false` means the current object/catalog is not handled (for
+/// example an external catalog), which must stay distinguishable from an OLAP
+/// table that simply has no partitions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DorisPartitionsResult {
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub partitions: Vec<DorisPartitionInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1986,6 +2114,7 @@ mod tests {
             ("SCHEMA", CompletionAssistantCandidateKind::Schema),
             ("TABLE", CompletionAssistantCandidateKind::Table),
             ("VIEW", CompletionAssistantCandidateKind::View),
+            ("MATERIALIZED_VIEW", CompletionAssistantCandidateKind::MaterializedView),
             ("PROCEDURE", CompletionAssistantCandidateKind::Procedure),
             ("FUNCTION", CompletionAssistantCandidateKind::Function),
             ("COLUMN", CompletionAssistantCandidateKind::Column),
@@ -2034,6 +2163,7 @@ mod tests {
             deferred_large_value_cells: Vec::new(),
             column_sortables: Vec::new(),
             spatial_columns: Vec::new(),
+            raw_key_cells: Vec::new(),
             spatial_values: Vec::new(),
             rows: vec![vec![
                 serde_json::json!(1391198305898897409i64),
@@ -2054,6 +2184,24 @@ mod tests {
             elasticsearch_raw_body: None,
             messages: Vec::new(),
         }
+    }
+
+    #[test]
+    fn raw_key_cells_are_optional_and_preserve_javascript_integer_fidelity() {
+        let mut result = bigint_result_sample();
+        assert!(serde_json::to_value(&result).unwrap().get("raw_key_cells").is_none());
+        result.raw_key_cells = vec![super::OriginalKeyCell {
+            row_index: 0,
+            column_index: 0,
+            value: serde_json::json!(1391198305898897409i64),
+        }];
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["raw_key_cells"][0]["value"], "1391198305898897409");
+        let restored: super::QueryResult = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored.raw_key_cells[0].value, "1391198305898897409");
+        let mut old_wire = serde_json::to_value(bigint_result_sample()).unwrap();
+        old_wire.as_object_mut().unwrap().remove("raw_key_cells");
+        assert!(serde_json::from_value::<super::QueryResult>(old_wire).unwrap().raw_key_cells.is_empty());
     }
 
     /// #7832: integers beyond JavaScript's ±(2^53 - 1) safe range must cross
@@ -2103,6 +2251,8 @@ mod tests {
             "0.1234567890123456789012345",
             "1.234567890123456789e30",
             "12345678901234567",
+            "753268957896739.3",
+            "84927609890987.63",
             "1e400",
             "1e-400",
         ] {

@@ -82,6 +82,10 @@ const taggedAiCliErrorKeys: Record<string, string> = {
 };
 
 const exactMessageKeys: Record<string, string> = {
+  MYSQL_DATA_CHARSET_READ_ONLY: "connection.mysqlDataCharsetReadOnly",
+  MYSQL_DATA_CHARSET_EXPORT_UNSUPPORTED: "connection.mysqlDataCharsetExportHint",
+  MYSQL_DATA_CHARSET_TRANSFER_UNSUPPORTED: "connection.mysqlDataCharsetExportHint",
+  MYSQL_DATA_CHARSET_SESSION_CHANGE_UNSUPPORTED: "connection.mysqlDataCharsetConflict",
   "Folder name must not contain a path": "sqlFileTree.folderNameInvalid",
   "This folder name is excluded from the SQL file browser": "sqlFileTree.folderNameExcluded",
   "The maximum SQL folder depth has been reached": "sqlFileTree.folderDepthExceeded",
@@ -96,12 +100,19 @@ const exactMessageKeys: Record<string, string> = {
 };
 
 const patterns: [RegExp, string][] = [
+  [/^MYSQL_DATA_CHARSET_READ_ONLY(?::[\s\S]*)?$/, "connection.mysqlDataCharsetReadOnly"],
+  [/^MYSQL_DATA_CHARSET_EXPORT_UNSUPPORTED(?::[\s\S]*)?$/, "connection.mysqlDataCharsetExportHint"],
+  [/^MYSQL_DATA_CHARSET_TRANSFER_UNSUPPORTED(?::[\s\S]*)?$/, "connection.mysqlDataCharsetExportHint"],
+  [/^MYSQL_DATA_CHARSET_SESSION_CHANGE_UNSUPPORTED(?::[\s\S]*)?$/, "connection.mysqlDataCharsetConflict"],
   [/^Plugin update blocked by active connections: ([\s\S]+)$/, "pluginPlatform.updateBlockedByConnections"],
   // src-tauri/src/commands/plugins.rs and crates/dbx-web/src/routes/plugins.rs uninstall guard.
   [/^Cannot uninstall plugin '(.+?)' while these connections still use it: ([\s\S]+)$/, "pluginPlatform.uninstallBlockedByConnections"],
   // crates/dbx-plugin-runtime provenance guard (installer.rs / marketplace.rs)
   [/^Plugin update source change requires confirmation:/, "pluginPlatform.updateSourceChangeRequired"],
   [/^Plugin downgrade to version .+ is not allowed/, "pluginPlatform.updateDowngradeRejected"],
+  // crates/dbx-plugin-runtime manifest engine gate (manifest.rs validate_engine_requirement):
+  // "Plugin '{id}' is incompatible: Plugin requires DBX >=x, but {version} is installed".
+  [/Plugin requires ((?:DBX Host API|DBX) .+?), but (.+?) is installed/, "pluginPlatform.updateBlockedByNewerDbx"],
   [/^(.+?) driver is not installed\. Please install it from the Driver Manager\.$/, "connection.driverNotInstalled"],
   [/^JRE (.+?) runtime is not installed\. Please install it from the Driver Manager\.$/, "connection.jreNotInstalled"],
   [/^System Java runtime was not found:/, "connection.systemJavaNotFound"],
@@ -144,7 +155,14 @@ const patterns: [RegExp, string][] = [
   [/^(?:SSH layer \d+ failed:\s*)?Failed to bind requested local port (\d+): ([\s\S]+)$/, "connection.sshLocalPortBindFailed"],
 
   // Query result export limits (crates/dbx-core/src/data/query_result_export.rs)
+  [/^Streaming export cannot page through this query\. Export a single SELECT statement, or load the full result first and export the loaded rows\.$/, "exportProgress.streamingUnsupported"],
+  [/^A manual transaction cannot use a result cursor, and this query cannot be split into pages\. Commit or roll back the transaction, then export again\.$/, "exportProgress.transactionUnsupported"],
+  // Still raised by the frontend for MongoDB exports (apps/desktop/src/stores/queryStore.ts).
   [/^Streaming export is unsupported for this query\. Simplify it or use a supported driver\.$/, "exportProgress.streamingUnsupported"],
+  // Paging a cursor-only query while a manual transaction is open: raised by the pagination planner
+  // (crates/dbx-sql-data/src/query_result_sql.rs) and by the store's OceanBase Oracle guard.
+  [/^This query requires an Agent result session for offset pagination$/, "editor.resultSessionRequiredForPaging"],
+  [/^This query requires an existing result session for offset pagination in a manual transaction$/, "editor.resultSessionRequiredForPaging"],
   // MongoDB Legacy agent failures: messages raised by the agent arrive wrapped in "Agent RPC
   // error (<code>): ", and the import path prefixes the row a batch-level failure belongs to.
   [/^(?:Agent RPC error \(-?\d+\): )?MongoDB Legacy Agent does not support insertMany; upgrade or reinstall the MongoDB Legacy driver$/, "mongo.import.legacyInsertUnsupported"],
@@ -175,10 +193,31 @@ const patterns: [RegExp, string][] = [
   // Filesystem (src-tauri/src/commands/fs_open.rs)
   [/^file does not exist: (.+)$/, "common.fileNotFound"],
 
-  // Web auth rate limiting (crates/dbx-web/src/auth.rs)
+  // Web auth rate limiting and captcha gate (crates/dbx-web/src/auth.rs)
   [/^Please try again in (\d+)s$/, "auth.rateLimited"],
+  [/^captcha_invalid$/, "auth.captchaInvalid"],
 
   // Dameng native dexp/dimp dump (crates/dbx-core/src/data/dameng_dump.rs)
+  // Oracle 数据泵，经 agent 执行（crates/dbx-core/src/query/oracle_datapump.rs）
+  [/^\[oracleDatapumpNotSupported\]/, "oracleDatapump.errorTags.notSupported"],
+  [/^\[oracleDatapumpConnectionRequired\]/, "oracleDatapump.errorTags.connectionRequired"],
+  [/^\[oracleDatapumpConnectionReadonly\]/, "oracleDatapump.errorTags.readonly"],
+  [/^\[oracleDatapumpPreflightDirectoryMissing\]/, "oracleDatapump.errorTags.directoryMissing"],
+  [/^\[oracleDatapumpPreflightDirectoryNotWritable\]/, "oracleDatapump.errorTags.directoryNotWritable"],
+  [/^\[oracleDatapumpPreflightDirectoryNoPrivilege\]/, "oracleDatapump.errorTags.directoryNoPrivilege"],
+  [/^\[oracleDatapumpPreflightCrossSchemaDenied\]/, "oracleDatapump.errorTags.crossSchemaDenied"],
+  [/^\[oracleDatapumpPreflightVersionUnsupported\]/, "oracleDatapump.errorTags.versionUnsupported"],
+  [/^\[oracleDatapumpBusy\]/, "oracleDatapump.errorTags.busy"],
+  [/^\[oracleDatapumpDirectoryNameInvalid\]/, "oracleDatapump.errorTags.directoryNameInvalid"],
+  [/^\[oracleDatapumpDirectoryPathInvalid\]/, "oracleDatapump.errorTags.directoryPathInvalid"],
+  [/^\[oracleDatapumpDirectoryPrivilegeDenied\]/, "oracleDatapump.errorTags.directoryPrivilegeDenied"],
+  [/^\[oracleDatapumpDirectoryCommandFailed\]/, "oracleDatapump.errorTags.directoryCommandFailed"],
+  [/^\[oracleDatapumpDirectoryPdbRestricted\]/, "oracleDatapump.errorTags.directoryPdbRestricted"],
+  [/^\[oracleDatapumpDirectoryInUse\]/, "oracleDatapump.errorTags.directoryInUse"],
+  [/^\[oracleDatapumpStartFailed\]/, "oracleDatapump.errorTags.connectionRequired"],
+  [/^\[oracleDatapumpConnectionFailed\]/, "oracleDatapump.errorTags.connectionRequired"],
+  [/^\[oracleDatapumpSessionUnavailable\]/, "oracleDatapump.errorTags.notSupported"],
+  [/^\[oracleDatapumpInvalidRequest\]/, "oracleDatapump.errorTags.connectionRequired"],
   [/^\[damengToolNotFound\]/, "damengDump.errors.toolNotFound"],
   [/^\[damengConnectionRequired\]/, "damengDump.errors.connectionRequired"],
   [/^\[damengPasswordMissing\]/, "damengDump.errors.passwordMissing"],
@@ -190,6 +229,7 @@ const patterns: [RegExp, string][] = [
 const paramNames: Record<string, string | string[]> = {
   "pluginPlatform.updateBlockedByConnections": "labels",
   "pluginPlatform.uninstallBlockedByConnections": ["plugin", "labels"],
+  "pluginPlatform.updateBlockedByNewerDbx": ["requirement", "current"],
   "connection.driverNotInstalled": "driver",
   "connection.jreNotInstalled": "jre",
   "ai.configNameExists": "name",

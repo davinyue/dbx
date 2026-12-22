@@ -262,7 +262,7 @@ pub(in crate::schema) async fn table_ddl(
         PoolKind::Postgres(p) if config.is_some_and(is_opengauss_family_config) => {
             match super::super::opengauss_table_ddl(p, schema, table).await {
                 Ok(ddl) => Ok(ddl),
-                Err(_) => super::super::pg_ddl(p, schema, table).await,
+                Err(_) => super::super::pg_ddl_compat_first(p, schema, table).await,
             }
         }
         PoolKind::Postgres(p) if config.is_some_and(is_questdb_config) => {
@@ -293,6 +293,9 @@ pub(in crate::schema) async fn object_source(
     object_type: &db::ObjectSourceKind,
 ) -> Result<Option<String>, String> {
     match pool {
+        PoolKind::Mysql(pool, mode) if *mode == MysqlMode::OceanBaseOracle => {
+            super::super::db::ob_oracle::get_object_source(pool, schema, name, object_type).await.map(Some)
+        }
         PoolKind::Mysql(pool, _) => super::super::mysql_object_source(
             pool,
             super::super::mysql_table_metadata_catalog(database, schema),
