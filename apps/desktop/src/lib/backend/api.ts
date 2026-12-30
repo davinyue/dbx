@@ -90,8 +90,6 @@ export const connectDb = forward("connectDb");
 export const connectDbWithInfo = forward("connectDbWithInfo");
 export const connectionDatabaseInfo = forward("connectionDatabaseInfo");
 export const saveConnectionDatabaseInfo = forward("saveConnectionDatabaseInfo");
-export const capturePostgresSchemaRenameTarget = forward("capturePostgresSchemaRenameTarget");
-export const savePostgresSchemaRenamePreferences = forward("savePostgresSchemaRenamePreferences");
 export const unlockConnectionWrites = forward("unlockConnectionWrites");
 export const lockConnectionWrites = forward("lockConnectionWrites");
 export const connectionWriteUnlockState = forward("connectionWriteUnlockState");
@@ -450,6 +448,9 @@ export const saveAiChatSelection = forward("saveAiChatSelection");
 export const loadAiChatSelection = forward("loadAiChatSelection");
 export const saveAiConfig = forward("saveAiConfig");
 export const loadAiConfig = forward("loadAiConfig");
+export const loadWebSearchConfig = forward("loadWebSearchConfig");
+export const loadWebSearchStatus = forward("loadWebSearchStatus");
+export const saveWebSearchConfig = forward("saveWebSearchConfig");
 export const saveAiConfigs = forward("saveAiConfigs");
 export const loadAiConfigs = forward("loadAiConfigs");
 export const setDefaultAiConfig = forward("setDefaultAiConfig");
@@ -1287,6 +1288,7 @@ export type {
   TransferStructureOperation,
   TransferStructureOperationKind,
   TransferOwnershipPreview,
+  TransferPreviewProgress,
   TableImportMode,
   TableImportConflictPolicy,
   TableImportStatus,

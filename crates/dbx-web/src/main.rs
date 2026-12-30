@@ -739,14 +739,6 @@ async fn serve() -> Result<(), String> {
         .route("/connection/connect-info", post(routes::connection::connect_db_with_info))
         .route("/connection/database-info", post(routes::connection::connected_database_info))
         .route("/connection/database-info/save", post(routes::connection::save_connection_database_info))
-        .route(
-            "/connection/postgres-schema-rename/target",
-            post(routes::connection::capture_postgres_schema_rename_target),
-        )
-        .route(
-            "/connection/postgres-schema-rename/preferences",
-            post(routes::connection::save_postgres_schema_rename_preferences),
-        )
         .route("/connection/write-unlock", post(routes::connection::unlock_connection_writes))
         .route("/connection/write-unlock/lock", post(routes::connection::lock_connection_writes))
         .route("/connection/write-unlock/state", post(routes::connection::connection_write_unlock_state))
@@ -1492,6 +1484,11 @@ async fn serve() -> Result<(), String> {
         .route("/saved-sql/folders/{id}", delete(routes::saved_sql::delete_saved_sql_folder))
         // AI
         .route("/ai/config", post(routes::ai::save_ai_config).get(routes::ai::load_ai_config))
+        .route(
+            "/ai/web-search-config",
+            post(routes::ai::save_web_search_config).get(routes::ai::load_web_search_config),
+        )
+        .route("/ai/web-search-status", get(routes::ai::load_web_search_status))
         .route("/ai/provider-config", post(routes::ai::save_ai_provider_config))
         .route("/ai/provider-configs", get(routes::ai::load_ai_provider_configs))
         .route("/ai/chat-selection", post(routes::ai::save_ai_chat_selection).get(routes::ai::load_ai_chat_selection))
